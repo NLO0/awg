@@ -1,10 +1,14 @@
+# Terraform (legacy files are no longer used by this repository)
 .terraform/
 *.tfstate
 *.tfstate.*
 *.tfplan
+
+# Private keys and VPN profiles
 *.pem
 *.key
 *.conf
 *.png
 *.qr
+
 crash.log
