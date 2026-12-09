@@ -1,6 +1,9 @@
 name: Deploy AmneziaWG
 
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
     inputs:
       action:
@@ -20,12 +23,43 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+      - name: Check formatting
+        working-directory: infra
+        run: terraform fmt -check -recursive
+      - name: Initialize provider
+        working-directory: infra
+        run: terraform init -backend=false -input=false
+      - name: Validate configuration
+        working-directory: infra
+        run: terraform validate
+
   terraform:
+    if: github.event_name == 'workflow_dispatch'
+    needs: validate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download previous Terraform state
+      - name: Restore previous Terraform state for apply
+        if: inputs.action == 'apply'
+        continue-on-error: true
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          workflow: deploy.yml
+          workflow_conclusion: success
+          branch: main
+          name: terraform-state
+          path: infra
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Restore previous Terraform state for destroy
         if: inputs.action == 'destroy'
         uses: dawidd6/action-download-artifact@v6
         with:
@@ -44,7 +78,7 @@ jobs:
         shell: bash
         run: |
           umask 077
-          printf '%s\n' "${{ secrets.OCI_PRIVATE_KEY }}" > "${RUNNER_TEMP}/oci_api_key.pem"
+          printf '%s\\n' "${{ secrets.OCI_PRIVATE_KEY }}" > "${RUNNER_TEMP}/oci_api_key.pem"
 
       - name: Terraform init
         working-directory: infra
