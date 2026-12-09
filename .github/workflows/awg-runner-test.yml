@@ -1,0 +1,106 @@
+name: AWG runner test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: awg-runner-test
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build and test AmneziaWG userspace tools
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential git iproute2
+
+      - name: Build official AmneziaWG tools
+        run: |
+          git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-tools.git "$RUNNER_TEMP/amneziawg-tools"
+          make -C "$RUNNER_TEMP/amneziawg-tools/src" -j"$(nproc)"
+          sudo make -C "$RUNNER_TEMP/amneziawg-tools/src" install
+          command -v awg
+          command -v awg-quick
+          awg --version
+
+      - name: Test key generation and config parsing
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          WORK="$RUNNER_TEMP/awg-smoke-test"
+          mkdir -p "$WORK"
+          chmod 700 "$WORK"
+
+          PRIVATE_KEY="$(awg genkey)"
+          PUBLIC_KEY="$(printf '%s' "$PRIVATE_KEY" | awg pubkey)"
+          test -n "$PRIVATE_KEY"
+          test -n "$PUBLIC_KEY"
+
+          cat > "$WORK/awg0.conf" <<EOF
+          [Interface]
+          PrivateKey = $PRIVATE_KEY
+          Address = 10.66.66.1/24
+          ListenPort = 443
+          Jc = 5
+          Jmin = 10
+          Jmax = 50
+          S1 = := 0
+          S2 = 0
+          H1 = 1
+          H2 = 2
+          H3 = 3
+          H4 = 4
+          EOF
+
+          # Parse/strip the sample config only. Do not bring up a tunnel.
+          awg-quick strip "$WORK/awg0.conf" > "$WORK/stripped.conf"
+          grep -q '^PrivateKey = ' "$WORK/stripped.conf"
+          grep -q '^ListenPort = 443$' "$WORK/stripped.conf"
+
+          {
+            echo "AmneziaWG userspace tools: OK"
+            echo "Key generation/public-key derivation: OK"
+            echo "awg-quick config parsing: OK"
+            echo
+            echo "Runner/kernel diagnostics:"
+            uname -a
+            echo
+            ip -brief address || true
+            echo
+            if [[ -e /dev/net/tun ]]; then
+              ls -l /dev/net/tun
+            else
+              echo "/dev/net/tun is not available"
+            fi
+            if modinfo amneziawg >/dev/null 2>&1; then
+              echo "AmneziaWG kernel module is installed"
+            else
+              echo "AmneziaWG kernel module is not installed"
+            fi
+          } | tee "$WORK/diagnostics.txt"
+
+          # Never publish private keys or generated tunnel configurations.
+          rm -f "$WORK/awg0.conf" "$WORK/stripped.conf"
+          unset PRIVATE_KEY PUBLIC_KEY
+
+      - name: Upload non-secret diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: awg-runner-diagnostics
+          path: ${{ runner.temp }}/awg-smoke-test/diagnostics.txt
+          if-no-files-found: ignore
+          retention-days: 3
