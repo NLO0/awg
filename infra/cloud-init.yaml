@@ -36,7 +36,7 @@ write_files:
       [Unit]
       Description=Install AmneziaWG on first boot
       Wants=network-online.target
-      After=network-online.target cloud-final.service
+      After=network-online.target
       ConditionPathExists=!/etc/awg-bootstrap-complete
 
       [Service]
