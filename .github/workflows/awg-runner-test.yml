@@ -15,9 +15,9 @@ concurrency:
 
 jobs:
   test:
-    name: Build and test AmneziaWG userspace tools
+    name: Build tools and probe AWG kernel support
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -35,6 +35,82 @@ jobs:
           command -v awg
           command -v awg-quick
           awg --version
+
+      - name: Probe kernel headers and attempt official module installation
+        shell: bash
+        run: |
+          set +e
+          WORK="$RUNNER_TEMP/awg-smoke-test"
+          mkdir -p "$WORK"
+          REPORT="$WORK/diagnostics.txt"
+
+          {
+            echo "=== Runner identity and kernel ==="
+            id
+            uname -a
+            echo
+            echo "=== Capabilities ==="
+            grep '^Cap' /proc/self/status
+            command -v capsh >/dev/null 2>&1 && capsh --print
+            echo
+            echo "=== Kernel build tree and headers ==="
+            ls -ld "/lib/modules/$(uname -r)" "/lib/modules/$(uname -r)/build" 2>&1
+            find /usr/src -maxdepth 2 -type d -name '*linux*headers*' -print 2>/dev/null | head -30
+            echo
+            echo "=== Exact running-kernel headers package ==="
+            apt-cache policy "linux-headers-$(uname -r)"
+          } | tee "$REPORT"
+
+          if apt-cache policy "linux-headers-$(uname -r)" | grep -q 'Candidate: [^(]'; then
+            sudo apt-get install -y "linux-headers-$(uname -r)" || true
+          else
+            echo "BLOCKED: no APT candidate for headers matching the running kernel." | tee -a "$REPORT"
+          fi
+
+          echo | tee -a "$REPORT"
+          echo "=== Official Amnezia PPA package probe ===" | tee -a "$REPORT"
+          sudo apt-get install -y software-properties-common python3-launchpadlib gnupg2 >>"$REPORT" 2>&1
+          sudo add-apt-repository -y ppa:amnezia/ppa >>"$REPORT" 2>&1
+          sudo apt-get update >>"$REPORT" 2>&1
+          apt-cache policy amneziawg | tee -a "$REPORT"
+
+          if apt-cache policy amneziawg | grep -q 'Candidate: [^(]'; then
+            echo "Attempting to install the official amneziawg package..." | tee -a "$REPORT"
+            sudo apt-get install -y amneziawg >>"$REPORT" 2>&1
+          else
+            echo "BLOCKED: official amneziawg package has no candidate for this runner image." | tee -a "$REPORT"
+          fi
+
+          echo | tee -a "$REPORT"
+          echo "=== Module load and interface creation test ===" | tee -a "$REPORT"
+          if modinfo amneziawg >>"$REPORT" 2>&1; then
+            echo "MODULE_FILE_PRESENT=YES" | tee -a "$REPORT"
+          else
+            echo "MODULE_FILE_PRESENT=NO" | tee -a "$REPORT"
+          fi
+
+          if sudo modprobe amneziawg >>"$REPORT" 2>&1; then
+            echo "MODULE_LOAD=SUCCESS" | tee -a "$REPORT"
+            if sudo ip link add dev awg0 type amneziawg >>"$REPORT" 2>&1; then
+              echo "AWG_INTERFACE_CREATE=SUCCESS" | tee -a "$REPORT"
+              ip -details link show awg0 | tee -a "$REPORT"
+              sudo ip link delete awg0 >>"$REPORT" 2>&1
+            else
+              echo "AWG_INTERFACE_CREATE=FAILED" | tee -a "$REPORT"
+            fi
+          else
+            echo "MODULE_LOAD=FAILED" | tee -a "$REPORT"
+            echo "AWG_INTERFACE_CREATE=NOT_TESTED" | tee -a "$REPORT"
+          fi
+
+          echo | tee -a "$REPORT"
+          echo "=== TUN device and addresses ===" | tee -a "$REPORT"
+          if [[ -e /dev/net/tun ]]; then ls -l /dev/net/tun | tee -a "$REPORT"; else echo "/dev/net/tun unavailable" | tee -a "$REPORT"; fi
+          ip -brief address | tee -a "$REPORT"
+
+          # The runner is ephemeral and this test does not expose an inbound UDP endpoint.
+          echo | tee -a "$REPORT"
+          echo "NOTE: successful module/interface tests do not establish an externally reachable VPN server." | tee -a "$REPORT"
 
       - name: Test key generation and config parsing
         shell: bash
@@ -65,34 +141,18 @@ jobs:
           H4 = 4
           EOF
 
-          # Parse/strip the sample config only. Do not bring up a tunnel.
           awg-quick strip "$WORK/awg0.conf" > "$WORK/stripped.conf"
           grep -q '^PrivateKey = ' "$WORK/stripped.conf"
           grep -q '^ListenPort = 443$' "$WORK/stripped.conf"
 
           {
+            echo
+            echo "=== Userspace checks ==="
             echo "AmneziaWG userspace tools: OK"
             echo "Key generation/public-key derivation: OK"
             echo "awg-quick config parsing: OK"
-            echo
-            echo "Runner/kernel diagnostics:"
-            uname -a
-            echo
-            ip -brief address || true
-            echo
-            if [[ -e /dev/net/tun ]]; then
-              ls -l /dev/net/tun
-            else
-              echo "/dev/net/tun is not available"
-            fi
-            if modinfo amneziawg >/dev/null 2>&1; then
-              echo "AmneziaWG kernel module is installed"
-            else
-              echo "AmneziaWG kernel module is not installed"
-            fi
-          } | tee "$WORK/diagnostics.txt"
+          } | tee -a "$WORK/diagnostics.txt"
 
-          # Never publish private keys or generated tunnel configurations.
           rm -f "$WORK/awg0.conf" "$WORK/stripped.conf"
           unset PRIVATE_KEY PUBLIC_KEY
 
