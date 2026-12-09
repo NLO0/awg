@@ -179,6 +179,105 @@ jobs:
           rm -f "$WORK/awg0.conf" "$WORK/stripped.conf"
           unset PRIVATE_KEY PUBLIC_KEY
 
+      - name: Run a local two-peer AWG tunnel smoke test
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          WORK="$RUNNER_TEMP/awg-local-peer-test"
+          mkdir -p "$WORK"
+          chmod 700 "$WORK"
+          cleanup() {
+            sudo awg-quick down "$WORK/awg0.conf" >/dev/null 2>&1 || true
+            sudo awg-quick down "$WORK/awg1.conf" >/dev/null 2>&1 || true
+            rm -rf "$WORK"
+          }
+          trap cleanup EXIT
+
+          # This is an isolated loopback test: both peers run inside this same
+          # ephemeral GitHub Actions VM. No public endpoint or secret is exposed.
+          PRIV0="$(awg genkey)"
+          PUB0="$(printf '%s' "$PRIV0" | awg pubkey)"
+          PRIV1="$(awg genkey)"
+          PUB1="$(printf '%s' "$PRIV1" | awg pubkey)"
+
+          cat > "$WORK/awg0.conf" <<EOF
+          [Interface]
+          PrivateKey = $PRIV0
+          Address = 10.77.0.1/24
+          ListenPort = 51820
+          Jc = 5
+          Jmin = 10
+          Jmax = 50
+          S1 = 0
+          S2 = 0
+          H1 = 1
+          H2 = 2
+          H3 = 3
+          H4 = 4
+
+          [Peer]
+          PublicKey = $PUB1
+          AllowedIPs = 10.77.0.2/32
+          Endpoint = 127.0.0.1:51821
+          PersistentKeepalive = 1
+          EOF
+
+          cat > "$WORK/awg1.conf" <<EOF
+          [Interface]
+          PrivateKey = $PRIV1
+          Address = 10.77.0.2/24
+          ListenPort = 51821
+          Jc = 5
+          Jmin = 10
+          Jmax = 50
+          S1 = 0
+          S2 = 0
+          H1 = 1
+          H2 = 2
+          H3 = 3
+          H4 = 4
+
+          [Peer]
+          PublicKey = $PUB0
+          AllowedIPs = 10.77.0.1/32
+          Endpoint = 127.0.0.1:51820
+          PersistentKeepalive = 1
+          EOF
+          chmod 600 "$WORK"/*.conf
+          unset PRIV0 PRIV1 PUB0 PUB1
+
+          sudo modprobe amneziawg
+          sudo awg-quick up "$WORK/awg0.conf"
+          sudo awg-quick up "$WORK/awg1.conf"
+
+          HANDSHAKE_OK=0
+          for attempt in $(seq 1 20); do
+            if sudo awg show awg0 latest-handshakes | awk '$2 > 0 { found=1 } END { exit !found }' &&
+               sudo awg show awg1 latest-handshakes | awk '$2 > 0 { found=1 } END { exit !found }'; then
+              HANDSHAKE_OK=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [[ "$HANDSHAKE_OK" -ne 1 ]]; then
+            echo "LOCAL_AWG_HANDSHAKE=FAILED"
+            sudo awg show all
+            exit 1
+          fi
+
+          echo "LOCAL_AWG_HANDSHAKE=SUCCESS"
+          if ping -I awg0 -c 3 -W 2 10.77.0.2; then
+            echo "LOCAL_AWG_TRAFFIC=SUCCESS"
+          else
+            echo "LOCAL_AWG_TRAFFIC=FAILED"
+            sudo awg show all
+            exit 1
+          fi
+
+          sudo awg show all
+          echo "NOTE: this validates only a local loopback tunnel inside one ephemeral runner; it does not create a publicly reachable VPN server."
+
       - name: Upload non-secret diagnostics
         if: always()
         uses: actions/upload-artifact@v4
