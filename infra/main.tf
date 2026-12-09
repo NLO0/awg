@@ -43,13 +43,19 @@ resource "oci_core_security_list" "awg" {
     protocol    = "6"
     source      = var.ssh_ingress_cidr
     description = "SSH"
-    tcp_options { min = 22 max = 22 }
+    tcp_options {
+      min = 22
+      max = 22
+    }
   }
   ingress_security_rules {
     protocol    = "17"
     source      = "0.0.0.0/0"
     description = "AmneziaWG"
-    udp_options { min = 443 max = 443 }
+    udp_options {
+      min = 443
+      max = 443
+    }
   }
 }
 resource "oci_core_subnet" "awg" {
