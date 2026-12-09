@@ -203,7 +203,7 @@ jobs:
           cat > "$WORK/awg0.conf" <<EOF
           [Interface]
           PrivateKey = $PRIV0
-          Address = 10.77.0.1/24
+          Address = 10.77.0.1/32
           ListenPort = 51820
           Jc = 5
           Jmin = 10
@@ -225,7 +225,7 @@ jobs:
           cat > "$WORK/awg1.conf" <<EOF
           [Interface]
           PrivateKey = $PRIV1
-          Address = 10.77.0.2/24
+          Address = 10.77.0.2/32
           ListenPort = 51821
           Jc = 5
           Jmin = 10
@@ -267,6 +267,8 @@ jobs:
           fi
 
           echo "LOCAL_AWG_HANDSHAKE=SUCCESS"
+          echo "=== Route selection ==="
+          ip route get 10.77.0.2
           if ping -I awg0 -c 3 -W 2 10.77.0.2; then
             echo "LOCAL_AWG_TRAFFIC=SUCCESS"
           else
