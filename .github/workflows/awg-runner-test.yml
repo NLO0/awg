@@ -179,22 +179,22 @@ jobs:
           rm -f "$WORK/awg0.conf" "$WORK/stripped.conf"
           unset PRIVATE_KEY PUBLIC_KEY
 
-      - name: Run a local two-peer AWG tunnel smoke test
+      - name: Run a two-namespace AWG tunnel smoke test
         shell: bash
         run: |
           set -Eeuo pipefail
-          WORK="$RUNNER_TEMP/awg-local-peer-test"
+          WORK="$RUNNER_TEMP/awg-netns-test"
           mkdir -p "$WORK"
           chmod 700 "$WORK"
           cleanup() {
-            sudo awg-quick down "$WORK/awg0.conf" >/dev/null 2>&1 || true
-            sudo awg-quick down "$WORK/awg1.conf" >/dev/null 2>&1 || true
+            sudo ip netns del awg-ns0 >/dev/null 2>&1 || true
+            sudo ip netns del awg-ns1 >/dev/null 2>&1 || true
             rm -rf "$WORK"
           }
           trap cleanup EXIT
 
-          # This is an isolated loopback test: both peers run inside this same
-          # ephemeral GitHub Actions VM. No public endpoint or secret is exposed.
+          # Separate network namespaces prevent either peer's tunnel address
+          # from being treated as a local address by the other peer.
           PRIV0="$(awg genkey)"
           PUB0="$(printf '%s' "$PRIV0" | awg pubkey)"
           PRIV1="$(awg genkey)"
@@ -203,7 +203,6 @@ jobs:
           cat > "$WORK/awg0.conf" <<EOF
           [Interface]
           PrivateKey = $PRIV0
-          Address = 10.77.0.1/32
           ListenPort = 51820
           Jc = 5
           Jmin = 10
@@ -218,14 +217,13 @@ jobs:
           [Peer]
           PublicKey = $PUB1
           AllowedIPs = 10.77.0.2/32
-          Endpoint = 127.0.0.1:51821
+          Endpoint = 192.0.2.2:51821
           PersistentKeepalive = 1
           EOF
 
           cat > "$WORK/awg1.conf" <<EOF
           [Interface]
           PrivateKey = $PRIV1
-          Address = 10.77.0.2/32
           ListenPort = 51821
           Jc = 5
           Jmin = 10
@@ -240,20 +238,49 @@ jobs:
           [Peer]
           PublicKey = $PUB0
           AllowedIPs = 10.77.0.1/32
-          Endpoint = 127.0.0.1:51820
+          Endpoint = 192.0.2.1:51820
           PersistentKeepalive = 1
           EOF
           chmod 600 "$WORK"/*.conf
           unset PRIV0 PRIV1 PUB0 PUB1
 
           sudo modprobe amneziawg
-          sudo awg-quick up "$WORK/awg0.conf"
-          sudo awg-quick up "$WORK/awg1.conf"
+          sudo ip netns add awg-ns0
+          sudo ip netns add awg-ns1
+          sudo ip link add veth-awg0 type veth peer name veth-awg1
+          sudo ip link set veth-awg0 netns awg-ns0
+          sudo ip link set veth-awg1 netns awg-ns1
+
+          sudo ip -n awg-ns0 addr add 192.0.2.1/30 dev veth-awg0
+          sudo ip -n awg-ns1 addr add 192.0.2.2/30 dev veth-awg1
+          sudo ip -n awg-ns0 link set lo up
+          sudo ip -n awg-ns1 link set lo up
+          sudo ip -n awg-ns0 link set veth-awg0 up
+          sudo ip -n awg-ns1 link set veth-awg1 up
+
+          sudo ip -n awg-ns0 link add awg0 type amneziawg
+          sudo ip -n awg-ns1 link add awg1 type amneziawg
+          sudo ip netns exec awg-ns0 awg setconf awg0 "$WORK/awg0.conf"
+          sudo ip netns exec awg-ns1 awg setconf awg1 "$WORK/awg1.conf"
+
+          sudo ip -n awg-ns0 addr add 10.77.0.1/32 dev awg0
+          sudo ip -n awg-ns1 addr add 10.77.0.2/32 dev awg1
+          sudo ip -n awg-ns0 link set awg0 mtu 1420 up
+          sudo ip -n awg-ns1 link set awg1 mtu 1420 up
+          sudo ip -n awg-ns0 route add 10.77.0.2/32 dev awg0
+          sudo ip -n awg-ns1 route add 10.77.0.1/32 dev awg1
+
+          echo "=== Underlay routes ==="
+          sudo ip -n awg-ns0 route get 192.0.2.2
+          sudo ip -n awg-ns1 route get 192.0.2.1
+          echo "=== Tunnel routes ==="
+          sudo ip -n awg-ns0 route get 10.77.0.2
+          sudo ip -n awg-ns1 route get 10.77.0.1
 
           HANDSHAKE_OK=0
           for attempt in $(seq 1 20); do
-            if sudo awg show awg0 latest-handshakes | awk '$2 > 0 { found=1 } END { exit !found }' &&
-               sudo awg show awg1 latest-handshakes | awk '$2 > 0 { found=1 } END { exit !found }'; then
+            if sudo ip netns exec awg-ns0 awg show awg0 latest-handshakes | awk '$2 > 0 { found=1 } END { exit !found }' &&
+               sudo ip netns exec awg-ns1 awg show awg1 latest-handshakes | awk '$2 > 0 { found=1 } END { exit !found }'; then
               HANDSHAKE_OK=1
               break
             fi
@@ -262,23 +289,24 @@ jobs:
 
           if [[ "$HANDSHAKE_OK" -ne 1 ]]; then
             echo "LOCAL_AWG_HANDSHAKE=FAILED"
-            sudo awg show all
+            sudo ip netns exec awg-ns0 awg show all
+            sudo ip netns exec awg-ns1 awg show all
             exit 1
           fi
-
           echo "LOCAL_AWG_HANDSHAKE=SUCCESS"
-          echo "=== Route selection ==="
-          ip route get 10.77.0.2
-          if ping -I awg0 -c 3 -W 2 10.77.0.2; then
+
+          if sudo ip netns exec awg-ns0 ping -I awg0 -c 3 -W 2 10.77.0.2; then
             echo "LOCAL_AWG_TRAFFIC=SUCCESS"
           else
             echo "LOCAL_AWG_TRAFFIC=FAILED"
-            sudo awg show all
+            sudo ip netns exec awg-ns0 awg show all
+            sudo ip netns exec awg-ns1 awg show all
             exit 1
           fi
 
-          sudo awg show all
-          echo "NOTE: this validates only a local loopback tunnel inside one ephemeral runner; it does not create a publicly reachable VPN server."
+          sudo ip netns exec awg-ns0 awg show all
+          sudo ip netns exec awg-ns1 awg show all
+          echo "NOTE: this validates two isolated peers in one ephemeral runner, not a publicly reachable VPN server."
 
       - name: Upload non-secret diagnostics
         if: always()
