@@ -1,0 +1,53 @@
+#cloud-config
+package_update: true
+packages:
+  - curl
+  - ca-certificates
+write_files:
+  - path: /usr/local/sbin/awg-bootstrap
+    owner: root:root
+    permissions: '0700'
+    content: |
+      #!/usr/bin/env bash
+      set -Eeuo pipefail
+      INSTALLER=/opt/install_amneziawg.sh
+      if [[ ! -s "$INSTALLER" ]]; then
+        curl -fL --retry 5 --retry-delay 5 https://github.com/bivlked/amneziawg-installer/releases/latest/download/install_amneziawg.sh -o "$INSTALLER"
+        chmod 0700 "$INSTALLER"
+      fi
+      set +e
+      bash "$INSTALLER" --yes --no-reboot --mobile
+      rc=$?
+      set -e
+      if [[ "$rc" -eq 75 ]]; then
+        systemctl reboot
+      elif [[ "$rc" -eq 0 ]]; then
+        touch /etc/awg-bootstrap-complete
+        systemctl disable awg-bootstrap.service
+        logger -t awg-bootstrap "AmneziaWG installation completed"
+      else
+        logger -t awg-bootstrap "Installer failed with exit code $rc"
+        exit "$rc"
+      fi
+  - path: /etc/systemd/system/awg-bootstrap.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Install AmneziaWG on first boot
+      Wants=network-online.target
+      After=network-online.target cloud-final.service
+      ConditionPathExists=!/etc/awg-bootstrap-complete
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/awg-bootstrap
+      TimeoutStartSec=infinity
+
+      [Install]
+      WantedBy=multi-user.target
+runcmd:
+  - mkdir -p /opt
+  - systemctl daemon-reload
+  - systemctl enable awg-bootstrap.service
+  - systemctl start awg-bootstrap.service
