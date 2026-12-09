@@ -1,0 +1,86 @@
+name: Deploy AmneziaWG
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Infrastructure action"
+        required: true
+        type: choice
+        options:
+          - apply
+          - destroy
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: awg-infrastructure
+  cancel-in-progress: false
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download previous Terraform state
+        if: inputs.action == 'destroy'
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          workflow: deploy.yml
+          workflow_conclusion: success
+          branch: main
+          name: terraform-state
+          path: infra
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Write OCI API key
+        shell: bash
+        run: |
+          umask 077
+          printf '%s\n' "${{ secrets.OCI_PRIVATE_KEY }}" > "${RUNNER_TEMP}/oci_api_key.pem"
+
+      - name: Terraform init
+        working-directory: infra
+        env: &oci_vars
+          TF_VAR_tenancy_ocid: ${{ secrets.OCI_TENANCY_OCID }}
+          TF_VAR_user_ocid: ${{ secrets.OCI_USER_OCID }}
+          TF_VAR_fingerprint: ${{ secrets.OCI_FINGERPRINT }}
+          TF_VAR_private_key_path: ${{ runner.temp }}/oci_api_key.pem
+          TF_VAR_region: ${{ secrets.OCI_REGION }}
+          TF_VAR_compartment_ocid: ${{ secrets.OCI_COMPARTMENT_OCID }}
+          TF_VAR_ssh_public_key: ${{ secrets.SSH_PUBLIC_KEY }}
+        run: terraform init -input=false
+
+      - name: Terraform apply
+        if: inputs.action == 'apply'
+        working-directory: infra
+        env: *oci_vars
+        run: |
+          terraform apply -auto-approve -input=false
+          terraform output
+
+      - name: Save Terraform state
+        if: inputs.action == 'apply' && success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-state
+          path: infra/terraform.tfstate
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Terraform destroy
+        if: inputs.action == 'destroy'
+        working-directory: infra
+        env: *oci_vars
+        run: terraform destroy -auto-approve -input=false
+
+      - name: Remove OCI key
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/oci_api_key.pem"
