@@ -82,6 +82,29 @@ jobs:
           fi
 
           echo | tee -a "$REPORT"
+          echo "=== Build official AmneziaWG kernel module from source ===" | tee -a "$REPORT"
+          git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git "$RUNNER_TEMP/amneziawg-kernel-module" >>"$REPORT" 2>&1
+          if [[ -d "$RUNNER_TEMP/amneziawg-kernel-module/src" ]]; then
+            if make -C "$RUNNER_TEMP/amneziawg-kernel-module/src" -j"$(nproc)" >>"$REPORT" 2>&1; then
+              echo "MODULE_BUILD=SUCCESS" | tee -a "$REPORT"
+              if sudo make -C "$RUNNER_TEMP/amneziawg-kernel-module/src" install >>"$REPORT" 2>&1; then
+                echo "MODULE_INSTALL=SUCCESS" | tee -a "$REPORT"
+              else
+                echo "MODULE_INSTALL=FAILED" | tee -a "$REPORT"
+              fi
+            else
+              echo "MODULE_BUILD=FAILED" | tee -a "$REPORT"
+            fi
+          else
+            echo "MODULE_BUILD=NOT_STARTED" | tee -a "$REPORT"
+          fi
+
+          echo | tee -a "$REPORT"
+          echo "=== Privileged runner context ===" | tee -a "$REPORT"
+          sudo -n id 2>&1 | tee -a "$REPORT"
+          sudo -n sh -c 'grep "^Cap" /proc/self/status; command -v capsh >/dev/null 2>&1 && capsh --print' 2>&1 | tee -a "$REPORT"
+
+          echo | tee -a "$REPORT"
           echo "=== Module load and interface creation test ===" | tee -a "$REPORT"
           if modinfo amneziawg >>"$REPORT" 2>&1; then
             echo "MODULE_FILE_PRESENT=YES" | tee -a "$REPORT"
