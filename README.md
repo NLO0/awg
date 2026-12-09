@@ -1,65 +1,42 @@
-# AmneziaWG on Oracle Cloud Always Free
+# AmneziaWG experiment on GitHub Actions
 
-GitHub хранит код и запускает Terraform; **VPN работает на Oracle VM**, не на GitHub Actions. Это бесплатный облачный вариант с целью 24/7, но без SLA и гарантии доступности ARM capacity.
+This repository runs a **short-lived AmneziaWG userspace smoke test** on a GitHub-hosted runner. It does not create a persistent VPN server.
 
-## Что создаётся
-- Ubuntu 24.04 ARM64, 1 OCPU / 6 GB RAM (в пределах Always Free квоты).
-- VCN, публичная подсеть, Internet Gateway, публичный IPv4.
-- UDP 443 для AmneziaWG, SSH 22.
-- Автоустановка AmneziaWG при первом запуске. Профили появятся в `/root/awg/`.
+## What the workflow does
 
-Используется [bivlked/amneziawg-installer](https://github.com/bivlked/amneziawg-installer), поддерживающий ARM64 и AmneziaWG 3.1.
+The workflow `.github/workflows/awg-runner-test.yml`:
 
-## 1. Oracle Cloud
-1. Создайте аккаунт [Oracle Cloud Free Tier](https://www.oracle.com/cloud/free/).
-2. В Console найдите OCID tenancy и home region.
-3. Создайте пользователя с API signing key и правами управления Compute/Networking в нужном compartment.
-4. Сохраните приватный PEM API key, OCID пользователя, fingerprint, OCID compartment и код региона.
-5. Создайте SSH-ключ: `ssh-keygen -t ed25519`. В GitHub нужен только публичный файл `.pub`.
+1. Starts a temporary Ubuntu GitHub Actions runner.
+2. Builds the official AmneziaWG userspace tools from [amnezia-vpn/amneziawg-tools](https://github.com/amnezia-vpn/amneziawg-tools).
+3. Checks that `awg` and `awg-quick` are installed.
+4. Generates temporary test keys and checks that a sample configuration can be parsed.
+5. Collects non-secret runner diagnostics and uploads them as an Actions artifact.
 
-## 2. GitHub Secrets
-В Settings → Secrets and variables → Actions добавьте:
+The workflow deliberately **does not** start a VPN interface, expose a UDP port, or upload private keys/configuration files.
 
-| Secret | Значение |
-|---|---|
-| OCI_TENANCY_OCID | OCID tenancy |
-| OCI_USER_OCID | OCID пользователя |
-| OCI_FINGERPRINT | Fingerprint API key |
-| OCI_PRIVATE_KEY | Полное содержимое приватного PEM API key |
-| OCI_REGION | Код home region, например eu-zurich-1 |
-| OCI_COMPARTMENT_OCID | OCID compartment |
-| SSH_PUBLIC_KEY | Публичный SSH-ключ одной строкой |
+## Run it
 
-Никогда не коммитьте приватные ключи или AWG-профили.
+1. Open the repository's **Actions** tab.
+2. Select **AWG runner test**.
+3. Click **Run workflow**.
+4. Open the completed run and download the `awg-runner-diagnostics` artifact.
 
-## 3. Запуск
-Actions → Deploy AmneziaWG → Run workflow → `apply`. Дождитесь окончания. При `out of host capacity` повторите позже или измените номер availability domain в `infra/variables.tf`.
+It also runs on pushes to `main` and pull requests.
 
-Workflow выведет публичный IP. Установка AWG продолжается на самой VM после запуска и необходимых перезагрузок.
+## Important limitations
 
-## 4. Получение профиля
-Когда установка завершилась, подключитесь (замените IP):
+GitHub-hosted runners are temporary virtual machines. A workflow run ending destroys the runner and its local state. GitHub Actions does not provide this workflow with a guaranteed public IP address and externally reachable UDP listener.
 
-```bash
-ssh -i ~/.ssh/id_ed25519 ubuntu@PUBLIC_IP
-sudo install -m 600 -o ubuntu -g ubuntu /root/awg/my_phone.conf /tmp/my_phone.conf
-exit
-```
+Therefore:
 
-На своём компьютере:
+- An AmneziaWG client on a phone, PC, or Netcraze router **cannot use this runner as a normal VPN server**.
+- Restarting the workflow does not make a continuous VPN; it starts a new temporary machine.
+- The workflow's successful result proves only that the userspace tools build and basic configuration parsing works. It does not prove that an inbound VPN tunnel can be reached.
+- No VPS, cloud account, third-party tunnel provider, or GitHub secret is required for this smoke test.
 
-```bash
-scp -i ~/.ssh/id_ed25519 ubuntu@PUBLIC_IP:/tmp/my_phone.conf .
-ssh -i ~/.ssh/id_ed25519 ubuntu@PUBLIC_IP 'sudo rm -f /tmp/my_phone.conf'
-```
+For a real 24/7 VPN endpoint, a machine with a stable, publicly reachable UDP address/port is required. GitHub Actions alone does not supply that network endpoint.
 
-Для другого устройства создайте отдельный профиль: `sudo bash /root/awg/manage_amneziawg.sh add my_laptop`.
+## Upstream projects
 
-## 5. Удаление
-Actions → Deploy AmneziaWG → Run workflow → `destroy`. Workflow использует Terraform state artifact последнего успешного запуска (хранится 90 дней). Если artifact истёк, не запускайте повторный apply поверх существующих ресурсов: сначала восстановите state.
-
-## Стоимость и ограничения
-Oracle Always Free Ampere A1 предоставляет до 1,500 OCPU-hours и 9,000 GB-hours в месяц (эквивалент 2 OCPU/12 GB при работе весь месяц); этот проект использует 1 OCPU/6 GB. Ресурсы Always Free доступны в home region, но свободная ARM capacity не гарантирована. Убедитесь в Oracle Console, что каждый ресурс помечен Always Free eligible. Бесплатный тариф требует регистрации и может потребовать банковскую карту для проверки. Не переходите на Pay As You Go и не создавайте платные ресурсы. Oracle может менять условия; 24/7 не гарантируется.
-
-## Безопасность
-SSH сейчас открыт с любого IPv4-адреса и защищён ключом. После запуска ограничьте `ssh_ingress_cidr` в `infra/variables.tf` до своего публичного IP в формате `x.x.x.x/32`. Terraform state сохраняется в Actions artifact — ограничьте доступ к репозиторию.
+- [AmneziaWG tools](https://github.com/amnezia-vpn/amneziawg-tools)
+- [AmneziaWG Linux kernel module](https://github.com/amnezia-vpn/amneziawg-linux-kernel-module)
