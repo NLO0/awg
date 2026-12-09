@@ -16,7 +16,7 @@ write_files:
         chmod 0700 "$INSTALLER"
       fi
       set +e
-      bash "$INSTALLER" --yes --no-reboot --mobile
+      bash "$INSTALLER" --yes --no-reboot --mobile --protocol=2.0
       rc=$?
       set -e
       if [[ "$rc" -eq 75 ]]; then
