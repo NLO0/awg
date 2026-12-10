@@ -1,0 +1,169 @@
+name: AWG temporary phone server
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: awg-temporary-phone-server
+  cancel-in-progress: false
+
+jobs:
+  phone-server:
+    name: Temporary AmneziaWG server (up to 6 hours)
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential git iproute2 iptables curl
+
+      - name: Build and load official AmneziaWG kernel module
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get install -y "linux-headers-$(uname -r)"
+          git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-linux-kernel-module.git "$RUNNER_TEMP/amneziawg-kernel-module"
+          make -C "$RUNNER_TEMP/amneziawg-kernel-module/src" -j"$(nproc)"
+          sudo make -C "$RUNNER_TEMP/amneziawg-kernel-module/src" install
+          sudo depmod -a
+          sudo modprobe amneziawg
+          modinfo amneziawg | head -20
+
+      - name: Install official AmneziaWG userspace tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-tools.git "$RUNNER_TEMP/amneziawg-tools"
+          make -C "$RUNNER_TEMP/amneziawg-tools/src" -j"$(nproc)"
+          sudo make -C "$RUNNER_TEMP/amneziawg-tools/src" install
+          awg --version
+
+      - name: Start temporary server and create phone config
+        id: server
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          WORK="$RUNNER_TEMP/awg-phone"
+          mkdir -p "$WORK"
+          chmod 700 "$WORK"
+
+          PORT=443
+          SERVER_ADDR=10.77.0.1/24
+          CLIENT_ADDR=10.77.0.2/32
+          SERVER_PRIVATE="$(awg genkey)"
+          SERVER_PUBLIC="$(printf '%s' "$SERVER_PRIVATE" | awg pubkey)"
+          CLIENT_PRIVATE="$(awg genkey)"
+          CLIENT_PUBLIC="$(printf '%s' "$CLIENT_PRIVATE" | awg pubkey)"
+
+          cat > "$WORK/server.conf" <<EOF
+          [Interface]
+          PrivateKey = $SERVER_PRIVATE
+          ListenPort = $PORT
+          Jc = 5
+          Jmin = 10
+          Jmax = 50
+          S1 = 0
+          S2 = 0
+          H1 = 1
+          H2 = 2
+          H3 = 3
+          H4 = 4
+
+          [Peer]
+          PublicKey = $CLIENT_PUBLIC
+          AllowedIPs = 10.77.0.2/32
+          EOF
+          chmod 600 "$WORK/server.conf"
+
+          PUBLIC_IP="$(curl -4 -fsS --max-time 15 https://api.ipify.org)"
+          if [[ -z "$PUBLIC_IP" ]]; then
+            echo "Could not determine runner public IPv4 address."
+            exit 1
+          fi
+
+          cat > "$WORK/phone.conf" <<EOF
+          [Interface]
+          PrivateKey = $CLIENT_PRIVATE
+          Address = $CLIENT_ADDR
+          DNS = 1.1.1.1
+          Jc = 5
+          Jmin = 10
+          Jmax = 50
+          S1 = 0
+          S2 = 0
+          H1 = 1
+          H2 = 2
+          H3 = 3
+          H4 = 4
+
+          [Peer]
+          PublicKey = $SERVER_PUBLIC
+          AllowedIPs = 0.0.0.0/0
+          Endpoint = $PUBLIC_IP:$PORT
+          PersistentKeepalive = 25
+          EOF
+          chmod 600 "$WORK/phone.conf"
+
+          sudo ip link add awg0 type amneziawg
+          sudo awg setconf awg0 "$WORK/server.conf"
+          sudo ip address add "$SERVER_ADDR" dev awg0
+          sudo ip link set mtu 1380 up dev awg0
+
+          WAN_IF="$(ip -4 route get 1.1.1.1 | awk '{for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}')"
+          if [[ -z "$WAN_IF" ]]; then
+            echo "Could not determine runner egress interface."
+            exit 1
+          fi
+          sudo sysctl -w net.ipv4.ip_forward=1
+          sudo iptables -I INPUT 1 -p udp --dport "$PORT" -j ACCEPT
+          sudo iptables -I FORWARD 1 -i awg0 -o "$WAN_IF" -j ACCEPT
+          sudo iptables -I FORWARD 1 -i "$WAN_IF" -o awg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+          sudo iptables -t nat -I POSTROUTING 1 -s 10.77.0.0/24 -o "$WAN_IF" -j MASQUERADE
+
+          echo "AWG_ENDPOINT=$PUBLIC_IP:$PORT" >> "$GITHUB_STEP_SUMMARY"
+          echo "AWG_ENDPOINT=$PUBLIC_IP:$PORT" >> "$GITHUB_OUTPUT"
+          echo "AWG server is running. Endpoint: $PUBLIC_IP:$PORT/UDP"
+          echo "The runner public egress address is not guaranteed to accept inbound UDP."
+          echo "Server public key: $SERVER_PUBLIC"
+          echo "Phone config is stored in a private workflow artifact; no private keys are printed."
+
+          unset SERVER_PRIVATE CLIENT_PRIVATE
+          rm -f "$WORK/server.conf"
+          echo "$WORK" > "$RUNNER_TEMP/awg-phone-workdir"
+
+      - name: Upload phone configuration
+        uses: actions/upload-artifact@v4
+        with:
+          name: awg-phone-client-config
+          path: ${{ runner.temp }}/awg-phone/phone.conf
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Wait for phone connection and monitor handshake
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          echo "Keep this workflow run active while testing from the phone."
+          echo "The job will stop automatically before GitHub's six-hour job limit."
+          for minute in $(seq 1 340); do
+            sleep 60
+            if (( minute % 2 == 0 )); then
+              echo "=== elapsed_minutes=$minute ==="
+              sudo awg show awg0
+              sudo iptables -vnL INPUT | head -12
+              sudo iptables -t nat -vnL POSTROUTING | head -12
+            fi
+          done
+
+      - name: Cleanup
+        if: always()
+        shell: bash
+        run: |
+          sudo ip link delete awg0 2>/dev/null || true
+          sudo iptables -D INPUT -p udp --dport 443 -j ACCEPT 2>/dev/null || true
