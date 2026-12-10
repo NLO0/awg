@@ -2,6 +2,11 @@ name: AWG temporary phone server
 
 on:
   workflow_dispatch:
+    inputs:
+      config_password:
+        description: "One-time passphrase to encrypt the phone config artifact"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -137,11 +142,25 @@ jobs:
           rm -f "$WORK/server.conf"
           echo "$WORK" > "$RUNNER_TEMP/awg-phone-workdir"
 
-      - name: Upload phone configuration
+      - name: Encrypt phone configuration
+        shell: bash
+        env:
+          CONFIG_PASSWORD: ${{ inputs.config_password }}
+        run: |
+          set -Eeuo pipefail
+          WORK="$RUNNER_TEMP/awg-phone"
+          openssl enc -aes-256-cbc -salt -pbkdf2 -iter 200000 \
+            -in "$WORK/phone.conf" \
+            -out "$WORK/phone.conf.enc" \
+            -pass env:CONFIG_PASSWORD
+          rm -f "$WORK/phone.conf"
+          unset CONFIG_PASSWORD
+
+      - name: Upload encrypted phone configuration
         uses: actions/upload-artifact@v4
         with:
-          name: awg-phone-client-config
-          path: ${{ runner.temp }}/awg-phone/phone.conf
+          name: awg-phone-client-config-encrypted
+          path: ${{ runner.temp }}/awg-phone/phone.conf.enc
           if-no-files-found: error
           retention-days: 1
 
